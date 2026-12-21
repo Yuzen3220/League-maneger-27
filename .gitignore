@@ -1,0 +1,15 @@
+.claude/
+node_modules/
+*.log
+tools/scrape/.cache/
+tools/scrape/.env
+tools/scrape/out/
+screenshots/
+chprof/
+chprof2/
+chprof3/
+chprof4/
+.wrangler
+dist/
+tools/kit3-result.json
+tools/discord-bot/out/

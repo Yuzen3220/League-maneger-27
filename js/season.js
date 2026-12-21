@@ -1,0 +1,583 @@
+// 새 시즌 경기 결과: 공식 일정(Schedule)의 경기를 치르고 기록한다.
+// - 우리 경기: 밴픽 준비 → 관전으로 직접 치른다. 경기일을 그냥 넘기면 코치가 대신 치른다(자동).
+// - 다른 팀 경기: 경기일이 지나면 양 팀 코치 밴픽 + 경기 엔진으로 결과를 만든다.
+// 결과는 App.state.season[경기 id] = { s1, s2, w, games } 로 저장하고, Results.list 에 붙여 경기 기록·순위표·폼에 쓴다.
+const Season = {
+  st() { return (App.state.season ||= {}); },
+  gameResult(g) {
+    return { win: g.side[g.over.win].t.id, side: g.over.win, t: g.t, kills: { B: g.side.B.kills, R: g.side.R.kills }, mvp: g.over.mvp.p.id,
+      teams: { B: g.side.B.t.id, R: g.side.R.t.id }, stats: g.pl.map(p => [p.p.id, p.c, p.k, p.d, p.a, Math.round(p.cs), p.p.name, Math.round(p.dmg || 0)]) };   // 이름: 나중에 팀을 떠나도 경기 리포트에 남게
+  },
+  // 표기: 스크림은 승패와 상관없이 정한 판수를 다 치르므로 'Bo3 · 2세트'가 아니라 '스크림 3판 · 2판째'
+  tag(series, game) { return series.fixed ? `스크림 ${series.fixed}판 · ${game}판째` : `Bo${series.bo} · ${game}세트`; },
+  seriesScore(series) { const sc = {}; series.games.forEach(x => { if (x.result) sc[x.result.win] = (sc[x.result.win] || 0) + 1; }); return sc; },
+  seriesOver(series) { if (series.fixed) return series.games.filter(x => x.result).length >= series.fixed; const need = Math.ceil((series.bo || 1) / 2); return Object.values(this.seriesScore(series)).some(v => v >= need); },
+  // 시리즈를 끝까지 자동으로 (이미 치른 세트는 그대로 두고 이어서)
+  autoSeries(m, series) {
+    series ||= { key: m.id, bo: m.bo || 1, games: [] };
+    series.games = series.games.filter(x => x.result);
+    let guard = 0;
+    while (!this.seriesOver(series) && guard++ < 7) {
+      const last = series.games[series.games.length - 1];
+      // 1세트는 t1이 블루, 이후에는 진 팀이 블루
+      const blue = !last ? m.t1 : last.result.win === m.t1 ? m.t2 : m.t1, red = blue === m.t1 ? m.t2 : m.t1;
+      const us = App.state.teamId === blue ? 'B' : App.state.teamId === red ? 'R' : null;
+      const S = Draft.make({ series, teams: { B: blue, R: red }, us, mode: 'delegate', official: true });
+      Draft.auto(S);
+      const g = Sim.create(S, S.game); let n = 0; while (!g.over && n++ < 4000) Sim.step(g);
+      series.games[series.games.length - 1].result = this.gameResult(g);
+    }
+    return series;
+  },
+  // 코치에게 맡기기 · 결과만 보기: 계산은 autoSeries와 똑같이, 다만 12ms씩 나눠 화면이 멈추지 않게 (세트당 약 1초씩 멈추던 것). 그동안 '코치가 경기 중' 표시로 다른 조작을 막는다
+  async simAsync(S) {
+    const g = Sim.create(S, S.game); let n = 0;
+    while (!g.over && n < 4000) { const t = performance.now(); while (!g.over && n++ < 4000 && performance.now() - t < 12) Sim.step(g); if (!g.over) await new Promise(r => setTimeout(r, 0)); }
+    return g;
+  },
+  busyOn(msg = '코치가 경기를 치르는 중…') { const o = document.createElement('div'); o.className = 'busy-ov'; o.innerHTML = `<div><i class="busy-sp"></i><b>${msg}</b></div>`; document.body.appendChild(o); return () => o.remove(); },
+  async autoSeriesAsync(m, series) {
+    series ||= { key: m.id, bo: m.bo || 1, games: [] };
+    series.games = series.games.filter(x => x.result);
+    let guard = 0;
+    while (!this.seriesOver(series) && guard++ < 7) {
+      const last = series.games[series.games.length - 1];
+      const blue = !last ? m.t1 : last.result.win === m.t1 ? m.t2 : m.t1, red = blue === m.t1 ? m.t2 : m.t1;
+      const us = App.state.teamId === blue ? 'B' : App.state.teamId === red ? 'R' : null;
+      const S = Draft.make({ series, teams: { B: blue, R: red }, us, mode: 'delegate', official: true });
+      Draft.auto(S);
+      const g = await this.simAsync(S);
+      series.games[series.games.length - 1].result = this.gameResult(g);
+    }
+    return series;
+  },
+  async delegateAsync(m) {
+    const off = this.busyOn();
+    try {
+      const plan = (App.state.plans || {})[m.id], d = App.state.draft;
+      const series = await this.autoSeriesAsync(m, plan ? plan.series : d && d.series && d.series.key === m.id ? d.series : null);
+      if (this.st()[m.id]) return series;
+      this.recordSeries(m.id, series);
+      if (App.state.draft && App.state.draft.series && App.state.draft.series.key === m.id) App.state.draft = null;
+      return series;
+    } finally { off(); }
+  },
+  // 경량 시뮬 (다른 팀끼리의 경기): 주전 평균 OVR + 코치 + 그날 컨디션으로 세트 승패만 빠르게 정한다
+  // 같은 동작(하루 진행 등) 안에서는 팀 전력을 한 번만 계산 — AI 영입 판단이 팀마다 리그 전체 전력을 수천 번 다시 계산하던 것 (2026-12-09)
+  _pwc: null,
+  power(t) {
+    if (!this._pwc) { this._pwc = new Map(); queueMicrotask(() => { this._pwc = null; }); }
+    const k = t.id + ':' + t.players.length, v = this._pwc.get(k); if (v !== undefined) return v;
+    const r = this._power(t); this._pwc.set(k, r); return r;
+  },
+  _power(t) { const l = Draft.lineup(t).filter(Boolean), C = typeof Cond !== 'undefined'; return (l.reduce((a, p) => a + (p.ovr || 60) + (C ? Cond.ovr(p) : 0), 0) / (l.length || 1)) - (5 - l.length) * 4 + ((Coach.team(t).draft + Coach.team(t).tactic) / 2 - 10) * .25 + (C ? Cond.team(t, l) : 0); },
+  lightSeries(m) {
+    const r = Sim.rng((App.state.seed || '') + ':light:' + m.id), t1 = Schedule.team(m.t1), t2 = Schedule.team(m.t2);
+    const cx = t => (Coach.tacticFor(t, m.id, m.bo) - Coach.team(t).tactic) * .25;   // 큰 무대 · 대대대 · 연승연패 특성
+    const p1 = this.power(t1) + cx(t1) + (r() - .5) * 5, p2 = this.power(t2) + cx(t2) + (r() - .5) * 5, series = { key: m.id, bo: m.bo || 1, games: [] };
+    let guard = 0;
+    while (!this.seriesOver(series) && guard++ < 7) {
+      const pre = typeof Meta2 !== 'undefined' && App.state.meta2 ? Meta2.lightDraft(t1, t2, r, series.games) : null;   // 팀 메타 인식으로 밴픽 → 챔피언 실제 강도(패치 · 숨은 카드)가 승부에 조금
+      const w1 = r() < 1 / (1 + Math.exp(-(p1 - p2 + (pre ? pre.edge : 0) + (r() - .5) * 4) / 8)), win = w1 ? m.t1 : m.t2, wt = w1 ? t1 : t2;
+      const kw = 14 + Math.floor(r() * 12), kl = Math.floor(kw * (.4 + r() * .45)),   /* 정밀 엔진 평균(이긴 팀 약 20 · 진 팀 약 13킬)에 맞춤 — 예전에는 빠른 시뮬 킬이 적어 우리 팀(정밀 엔진) 선수만 통계 상위에 몰렸다 */ mvp = Draft.lineup(wt).filter(Boolean)[Math.floor(r() * 5)] || {};
+      const res = { win, side: w1 ? 'B' : 'R', t: 1500 + Math.floor(r() * 900), kills: { B: w1 ? kw : kl, R: w1 ? kl : kw }, mvp: mvp.id || null, teams: { B: m.t1, R: m.t2 }, stats: [] };
+      res.stats = this.fakeStats(res, t1, t2, r, series.games, pre); if (res.stats.length) res.mvp = this.fakeMvp(res);
+      series.games.push({ game: series.games.length + 1, ...(pre ? { bans: pre.bans } : {}), picks: { B: res.stats.slice(0, 5).map(x => ({ c: x[1], pid: x[0] })), R: res.stats.slice(5).map(x => ({ c: x[1], pid: x[0] })) }, result: res });
+    }
+    return series;
+  },
+  // 빠른 시뮬 세트의 선수 기록 [pid, 챔피언, K, D, A, CS, 이름, 피해량] — 킬은 포지션 · OVR 가중으로 나누고, 데스는 상대 킬만큼, 어시스트는 킬마다 팀원 확률로
+  //   챔피언은 그 선수의 주력 챔피언에서 (같은 세트 · 같은 매치에서 겹치지 않게)
+  FK: { k: { TOP: 1, JGL: .85, MID: 1.1, BOT: 1.7, SUP: .35 }, d: { TOP: .9, JGL: 1.3, MID: 1, BOT: .9, SUP: .8 }, a: { TOP: .42, JGL: .62, MID: .55, BOT: .5, SUP: .78 },   // 정밀 엔진 비중에 맞춤 (킬: 원딜 약 35% · 미드 22% · 탑 20% · 정글 16% · 서폿 8%)
+    cs: { TOP: 8.2, JGL: 6.1, MID: 8.7, BOT: 9.5, SUP: 1.3 }, dpm: { TOP: 480, JGL: 400, MID: 580, BOT: 640, SUP: 210 } },   // 정밀 엔진 평균(탑 470 · 정글 420 · 미드 570 · 원딜 670 · 서폿 200)에 맞춤
+  fakeStats(res, t1, t2, r, prev = [], pre = null) {
+    const L = [Draft.lineup(t1), Draft.lineup(t2)]; if (L.some(l => l.filter(Boolean).length < 5)) return [];
+    const used = new Set(prev.flatMap(x => [...(x.picks.B || []), ...(x.picks.R || [])].map(p => p.c))), F = this.FK, min = res.t / 60;
+    const pickW = (ps, key) => { const w = ps.map(p => F[key][p.role] * Math.pow((p.ovr || 70) / 80, key === 'd' ? -2 : 2)); let x = r() * w.reduce((a, b) => a + b, 0); for (let i = 0; i < ps.length; i++) { x -= w[i]; if (x <= 0) return i; } return ps.length - 1; };
+    const out = [];
+    [['B', L[0]], ['R', L[1]]].forEach(([k, ps]) => {
+      const o = k === 'B' ? 'R' : 'B', won = res.win === (k === 'B' ? t1.id : t2.id), kk = Array(5).fill(0), dd = Array(5).fill(0), aa = Array(5).fill(0);
+      for (let i = 0; i < res.kills[k]; i++) { const j = pickW(ps, 'k'); kk[j]++; ps.forEach((p, q) => { if (q !== j && r() < F.a[p.role]) aa[q]++; }); }
+      for (let i = 0; i < res.kills[o]; i++) dd[pickW(ps, 'd')]++;
+      ps.forEach((p, j) => {
+        // 주력 챔피언 중 그 포지션 챔피언 · 지금 메타 가중 (베타 제보: AI끼리 경기에서 엉뚱한 픽 — 솔랭에서 한 다른 포지션 챔피언까지 골랐고, 피어리스로 다 쓰면 챔피언이 비었다)
+        const T = { S: 2.2, A: 1.5, B: 1, C: .7, D: .45 }, mw = c => T[Draft.tier ? Draft.tier(c) : 'C'] || .7;
+        let mains = typeof Mastery !== 'undefined' && Mastery.mains ? Mastery.mains(p).filter(e => !used.has(e[0]) && Draft.fits(e[0], p.role)).map(([c, w]) => [c, w * mw(c)]) : [];
+        if (!mains.length) mains = Champions.list.filter(c => (c.positions || []).includes(p.role) && !used.has(c.id)).map(c => [c.id, mw(c.id)]).sort((a, b) => b[1] - a[1]).slice(0, 12);   // 주력을 다 쓰면 그 포지션 메타 챔피언
+        const c = pre && pre.picks[k][j] && pre.picks[k][j].c ? pre.picks[k][j].c : mains.length ? Mastery.wpick(mains, r()) : null; if (c) used.add(c);
+        const q = .9 + ((p.ovr || 70) - 70) / 150, wf = won ? 1.05 : .95, n = () => .85 + r() * .3;
+        out.push([p.id, c, kk[j], dd[j], aa[j], Math.round(F.cs[p.role] * min * q * wf * n()), 0, Math.round(F.dpm[p.role] * min * q * wf * n() * (1 + (kk[j] - 2) * .02))]);
+      });
+    });
+    return out;
+  },
+  fakeMvp(res) {
+    const wk = res.side === 'B' ? res.stats.slice(0, 5) : res.stats.slice(5);
+    const tot = wk.reduce((s, x) => s + (x[7] || 0), 0) || 1;
+    const tk = Math.max(1, res.kills[res.side] || wk.reduce((s, x) => s + x[2], 0)), role = pid => ((Player.find(pid) || {}).p || {}).role;
+    return wk.map(x => [x[0], role(x[0]) ? this.perfR(role(x[0]), x[2], x[3], x[4], (x[7] || 0) / tot, (x[2] + x[4]) / tk) : this.perf(x[2], x[3], x[4], (x[7] || 0) / tot)]).sort((a, b) => b[1] - a[1])[0][0];
+  },
+  // 오늘 아직 치르지 않은 우리 경기
+  today() { const my = App.state.teamId, d = Clock.today(); return Schedule.matches.find(m => (m.t1 === my || m.t2 === my) && m.t1 && m.t2 && m.t.slice(0, 10) === d && !this.st()[m.id]) || null; },
+  // 경기를 코치에게 맡기고 결과만 (이미 치른 세트는 그대로 두고 남은 세트를 정식 엔진으로)
+  delegate(m) {
+    const plan = (App.state.plans || {})[m.id], d = App.state.draft;
+    const series = this.autoSeries(m, plan ? plan.series : d && d.series && d.series.key === m.id ? d.series : null);
+    this.recordSeries(m.id, series);
+    if (App.state.draft && App.state.draft.series && App.state.draft.series.key === m.id) App.state.draft = null;
+    return series;
+  },
+  recordSeries(id, series) {
+    const m = Schedule.all.find(x => x.id === id); if (!m || this.st()[id]) return;
+    const sc = this.seriesScore(series), s1 = sc[m.t1] || 0, s2 = sc[m.t2] || 0;
+    this.st()[id] = { e: m.event, t1: m.t1, t2: m.t2, s1, s2, w: s1 > s2 ? 1 : 2, games: series.games.filter(x => x.result).map(x => ({ win: x.result.win, t: x.result.t, k: x.result.kills, mvp: x.result.mvp, teams: x.result.teams, ...(x.result.stats && x.result.stats.length ? { s: x.result.stats } : { picks: { B: (x.picks.B || []).map(p => p.c), R: (x.picks.R || []).map(p => p.c) } }) })) };
+    this.rate(series, m);
+    if (typeof Mastery !== 'undefined' && Mastery.base) Mastery.fromSeries(series, m);   // 공식전 숙련도
+    if (typeof Cond !== 'undefined' && !this._stale) Cond.after(m, series);
+    if (typeof Talk !== 'undefined' && !this._stale) Talk.after(m, series);
+    if (typeof Rivalry !== 'undefined') Rivalry.after(m, series);
+    this.resolve();
+    this.inject();
+    const my = App.state.teamId, t1 = Schedule.team(m.t1), t2 = Schedule.team(m.t2);
+    if ((m.t1 === my || m.t2 === my) && !App.state.unemployed) {
+      const won = (m.t1 === my) === (s1 > s2), ev = Schedule.eventOf(m);
+      const rv = typeof Rivalry !== 'undefined' && Rivalry.ofMatch(m);
+      const W = s1 > s2 ? t1 : t2, Lt = s1 > s2 ? t2 : t1, ws = Math.max(s1, s2), ls = Math.min(s1, s2);
+      if (typeof Recap !== 'undefined') Recap.post(m, '결과'); else Market.post(`[결과] ${t1.short} ${s1}:${s2} ${t2.short}${rv ? ` · ${rv.name}` : ''}`, `${ev ? ev.label + ' ' : ''}${rv ? `라이벌전 '${rv.name}'에서` : '경기에서'} ${Sim.josa(W.name, '이', '가')} ${Sim.josa(Lt.name, '을', '를')} ${ws}:${Sim.josa(ls, '으로', '로')} ${ls ? '꺾었습니다' : '완파했습니다'}.`, null);
+      // 결과 메시지 시각: 오늘 경기면 경기 시작 + 세트당 약 50분, 지난 경기를 오늘 처리하면 아침
+      const end = m.t.slice(0, 10) === Clock.today() ? Math.min(23 * 60 + 50, +m.t.slice(11, 13) * 60 + +m.t.slice(14, 16) + (s1 + s2) * 50) : 8 * 60, time = `${String(Math.floor(end / 60)).padStart(2, '0')}:${String(end % 60).padStart(2, '0')}`;
+      if (typeof Inbox !== 'undefined') Inbox.push({ time, from: { name: '코칭스태프', role: 'coach' }, subject: `${won ? '승리' : '패배'} — ${t1.short} ${s1}:${s2} ${t2.short}`, link: 'match-history', body: (() => { const us = m.t1 === my ? s1 : s2, them = m.t1 === my ? s2 : s1, o = m.t1 === my ? t2 : t1; return `${ev ? ev.label + ' 경기에서 ' : ''}${won ? `${Sim.josa(o.name, '을', '를')} ${us}:${Sim.josa(them, '으로', '로')} 이겼습니다.` : `${o.name}에 ${us}:${Sim.josa(them, '으로', '로')} 졌습니다.`}\n\n경기 기록에서 세트별 내용을 볼 수 있습니다.`; })() });
+    }
+  },
+  // 경기 평점 (1~10): 정식 엔진 경기는 KDA·승패·POG로, 경량 시뮬은 승패와 약간의 편차로. 선수마다 최근 5경기만 둔다
+  // 한 경기 평점. 보통 승리 7점대 · 캐리 8~9 · 패배 4~5 (예전 식은 이긴 팀 대부분이 10점 상한에 걸렸다)
+  rating(k, d, a, won, mvp, role, share, kp) { return 5.5 + (won ? .5 : -.4) + (role ? this.perfR(role, k, d, a, share, kp) : this.perf(k, d, a)) + (mvp ? .7 : 0); },
+  // 포지션 기준 활약 (POG · 평점): 포지션 평균(엔진 측정값)과 비교한다. 서폿 · 정글은 어시 · 킬 관여, 원딜 · 미드 · 탑은 킬 · 피해 비중을 더 본다
+  //   예전 식은 포지션 구분 없이 킬 · 딜 위주라 POG가 원딜 33% · 서폿 8%로 쏠렸다 (베타 제보)
+  PB: { TOP: { k: 3, d: 2.6, a: 4.1, sh: .2 }, JGL: { k: 3, d: 4.3, a: 4.9, sh: .17 }, MID: { k: 4.5, d: 3.1, a: 4, sh: .26 }, BOT: { k: 3.6, d: 2.8, a: 4.8, sh: .26 }, SUP: { k: 1.5, d: 2.9, a: 5.9, sh: .11 } },
+  PW: { TOP: { k: .22, a: .1, d: .32, sh: 5, kp: .7 }, JGL: { k: .21, a: .15, d: .26, sh: 3.5, kp: 1.5 }, MID: { k: .21, a: .1, d: .3, sh: 5, kp: .6 }, BOT: { k: .16, a: .07, d: .3, sh: 3.4, kp: .4 }, SUP: { k: .2, a: .16, d: .3, sh: 3, kp: 1.25 } },
+  perfR(role, k, d, a, share, kp) {
+    const B = this.PB[role] || this.PB.MID, W = this.PW[role] || this.PW.MID;
+    return .35 + W.k * (k - B.k) + W.a * (a - B.a) - W.d * (d - B.d) + (share != null ? W.sh * (share - B.sh) : 0) + (kp != null ? W.kp * (kp - .55) : 0);
+  },
+  // 한 세트 활약 점수: 평점과 POG가 같은 기준을 쓴다 (예전에는 POG가 킬 위주라 데스가 많은 선수가 평점 1위 선수 대신 POG를 받았다 — 베타 제보). dmgShare: 팀 피해량 중 비율(동점 정리용)
+  perf(k, d, a, dmgShare = 0) { return k * .22 + a * .09 - d * .3 + dmgShare * .5; },
+  rate(series, m) {
+    const R = (App.state.ratings ||= {}), push = (id, v) => { if (!id) return; const l = R[id] ||= []; l.push(Math.round(Math.max(3, Math.min(10, v)) * 10) / 10); if (l.length > 5) l.shift(); };
+    series.games.forEach((x, gi) => {
+      const res = x.result; if (!res) return;
+      if (res.stats && res.stats.length) { const tk = { B: 0, R: 0 }, td = { B: 0, R: 0 }; res.stats.forEach((x, i) => { const k0 = i < 5 ? 'B' : 'R'; tk[k0] += x[2]; td[k0] += x[7] || 0; }); res.stats.forEach(([pid, , k, d, a, , , dm], i) => { const t = Player.find(pid), won = t && t.t.id === res.win, sd = i < 5 ? 'B' : 'R'; push(pid, Season.rating(k, d, a, won, res.mvp === pid, t && t.p.role, (dm || 0) / Math.max(1, td[sd]), (k + a) / Math.max(1, tk[sd]))); }); }
+      else [m.t1, m.t2].forEach(tid => { const t = Schedule.team(tid); if (!t) return; Draft.lineup(t).forEach((p, i) => { if (p) push(p.id, 6.3 + (tid === res.win ? .6 : -.5) + (G.rand(p.id + m.id + gi, 'rt') - .5) * 2 + (res.mvp === p.id ? .9 : 0)); }); });
+    });
+  },
+  // 경기일이 지난 경기 처리 (하루에 많아야 수십 경기). 결과가 나올 때마다 다음 대진이 채워지므로 날짜순으로 하나씩
+  process(today) {
+    if (!App.db || !Schedule.all || !Champions.list || !Mastery.pools) return;
+    const my = App.state.teamId;
+    this.resolve();
+    for (let guard = 0; guard < 3000; guard++) {
+      const m = Schedule.all.find(m => m.t1 && m.t2 && m.t.slice(0, 10) < today && !this.st()[m.id]); if (!m) break;
+      const plan = (App.state.plans || {})[m.id], mine = !App.state.unemployed && (m.t1 === my || m.t2 === my);
+      // 우리 경기를 직접 치르지 않고 넘겼으면 코치가 정식 엔진으로 대신 치른다. 나머지는 경량 시뮬
+      // 사흘 넘게 지난 경기가 이제야 처리되면(예전 버전 세이브의 대진 · 늦게 채워진 슬롯) 우리 경기도 조용히 결과만 — 라커룸 한마디 · 컨디션 변화 없이
+      //   (베타 제보: LCK 정규 시즌 중에 이미 끝난 퍼스트 스탠드의 G2전 패배 라커룸 메시지가 떴다)
+      const stale = m.t.slice(0, 10) < Store.addDays(today, -3);
+      const series = mine && !stale ? this.autoSeries(m, plan ? plan.series : null) : this.lightSeries(m);
+      this._stale = stale; try { this.recordSeries(m.id, series); } finally { this._stale = false; }
+    }
+    // 같은 날 앞 경기 결과로 그날 다음 대진이 정해지는 대회(EWC · 퍼스트 스탠드 조별, KeSPA컵, MSI 플레이인 등):
+    //   오늘 경기 중 '우리 경기 또는 아직 대진이 비어 있는 경기'보다 앞 시간의 다른 팀 경기는 오늘 미리 처리한다.
+    //   예전에는 다음 날에야 처리돼 우리 대진이 그날이 지난 뒤 정해지고, 다음 날 코치가 대신 치러 버렸다 (베타 제보: 일부 대회가 멈추지 않고 즉시 계산)
+    if (!App.state.unemployed) for (let guard = 0; guard < 60; guard++) {
+      this.resolve();
+      const todays = Schedule.all.filter(m => m.t.slice(0, 10) === today && !m.dead && !this.st()[m.id]);
+      const gate = todays.filter(m => !m.t1 || !m.t2 || m.t1 === my || m.t2 === my).reduce((t, m) => (!t || m.t < t ? m.t : t), null);
+      if (!gate) break;
+      const m = todays.filter(m => m.t1 && m.t2 && m.t1 !== my && m.t2 !== my && m.t < gate).sort((a, b) => a.t.localeCompare(b.t))[0]; if (!m) break;
+      this.recordSeries(m.id, this.lightSeries(m));
+    }
+  },
+
+  // ---------- 대진 채우기 ----------
+  // 템플릿에 팀이 비어 있는 경기(플레이오프 · 국제대회 · 앞 단계 순위로 갈리는 2단계 정규 시즌)를 순위와 대진 결과로 채운다.
+  // - 'S:n' 슬롯: 앞 단계(dependsOn)가 끝나면 그 순위 n위
+  // - 빈 슬롯: 라운드(탭)별로, 앞 라운드가 끝나면 살아남은 팀끼리. 진출팀은 정해지는 순간 App.state.brk 에 고정
+  // 결과에 팀을 같이 저장하므로 일정을 다시 만들어도(Schedule.build) 같은 대진이 나온다.
+  // 진출팀 수 (없으면 경기 수로 추정)
+  Q: { 'lck-cup': 8, 'lck-rtm': 4, 'lck-playin': 4, 'lck-po': 6, 'lpl-s1': 2, 'lpl-s1po': 12, 'lpl-s2po': 10, 'lpl-gf': 8, 'lpl-rf': 4, 'lec-versuspo': 8, 'lec-springpo': 6, 'lec-summerpo': 6,
+    'lcs-lockin': 8, 'lcs-springpo': 6, 'lcs-summerpo': 6, 'first-stand': 8, msi: 10, ewc: 16, 'worlds-playin': 4, worlds: 16, kespa: 10 },
+  INTL: ['LCK', 'LPL', 'LEC', 'LCS', 'LCK', 'LPL', 'LEC', 'LCS', 'LCK', 'LPL'],
+  // 실제 대진 연결표 (tools/bracket-wire.py → js/brackets-data.js, 2026 실제 경기에서 뽑음). 경기 순서(시간순)마다 [팀1, 팀2]
+  //   R5 = 앞 단계 순위 5위(대회 안에 정해진 경기가 있으면 그 순위) · LCK2 = LCK 2위(국제대회) · X = 게임에 없는 팀 자리(남은 팀 중 다음 순위)
+  //   Q1 = 앞 플레이-인 진출 1번 · W3 / L3 = 3번 경기 승자 / 패자 · adv: 이 대회에서 본선에 올라가는 팀 · top: 최종 순위 앞자리
+  //   예전에는 모든 대진을 '몇 패 전까지 살아남은 팀끼리'로 채워 Road to MSI(실제 6팀)를 4팀으로 치르고, 진 팀이 다음 라운드에 다시 나오기도 했다 (베타 제보)
+  get WIRE() { return (this._wire ||= { ...(typeof BRACKETS !== 'undefined' ? BRACKETS : {}), ...this.WIRE_EXTRA }); },
+  // 수집 데이터에 없는 대회의 연결표 (Road to EWC 2026 실제 대진). seedFrom: 시드 = 그 대회의 지금까지 순위, 디펜딩 챔피언(전년도 EWC 우승팀)은 뺀다
+  WIRE_EXTRA: {
+    // LCK 플레이-인 (실제 규정): 1라운드 레전드 5위 vs 라이즈 1위(승자 플레이오프) · 라이즈 2위 vs 3위, 2라운드 1경기 패자 vs 2경기 승자. 시드는 pool()의 그룹 순서
+    'lck-playin': { m: [['R5', 'R6'], ['R7', 'R8'], ['L0', 'W1']], adv: ['W2', 'W0'] },
+    // LPL 지역 결승 (실제: 챔피언십 포인트 상위 4팀, 이미 진출한 팀 제외 → 게임: 그랜드 파이널 3~6위). 1경기 승자 진출, 1경기 패자 vs 2경기 승자
+    'lpl-rf': { m: [['R1', 'R2'], ['R3', 'R4'], ['L0', 'W1']], adv: ['W0', 'W2'] },
+    'lck-ewcq': { seedFrom: 'lck-r12', exclude: 'ewc', n: 9, adv: ['W11', 'W13', 'L13'],
+      m: [['R8', 'R9'], ['R2', 'R7'], ['R3', 'R6'], ['R1', 'W0'], ['R4', 'R5'], ['W1', 'W2'], ['W3', 'W4'], ['L1', 'L2'], ['L3', 'L4'], ['L6', 'W7'], ['L5', 'W8'], ['W5', 'W6'], ['W9', 'W10'], ['L11', 'W12']] },
+  },
+  defender(e, base) { return (App.state.champs || {})[`${e.year - 1}:${base}`] || (this.WIRE[base] || {}).def; },
+  // EWC의 LCK 자리: Road to MSI 우승팀 → Road to EWC 진출 2팀(승자조 결승 승자 · 최종전 승자, Road to MSI 우승팀과 겹치면 최종전 패자) → 나머지 순위
+  lckEwc(e) {
+    const rk = this.leagueRank('LCK', e.year, e.start), q = Schedule.events.find(x => x.base === 'lck-ewcq' && x.year === e.year), W = this.WIRE['lck-ewcq'];
+    const ms = q ? this.byTime(this.bracket(q.id)) : [], adv = ms.length === W.m.length ? W.adv.map(s => this.wireAt(ms, s)).filter(Boolean) : [];
+    const rtm = Schedule.events.find(x => x.base === 'lck-rtm' && x.year === e.year), top = rtm ? this.ranking(rtm)[0] : rk[0];
+    return [...new Set([top, ...adv.filter(t => t !== top).slice(0, 2), ...adv, ...rk])].filter(Boolean);
+  },
+  byTime(l) { return [...l].sort((a, b) => a.t.localeCompare(b.t)); },
+  isWL(s) { return /^[WL]\d+$/.test(s); },
+  wireAt(ms, s) { const m = ms[+s.slice(1)]; return m && this.rec(m) ? (s[0] === 'W' ? this.winner(m) : this.loser(m)) : null; },
+  wireFeed(e, Wd) { return Wd.feed && Schedule.events.find(x => x.base === Wd.feed && x.year === e.year); },
+  // 시드 칸('경기:쪽') → 팀
+  // 시드는 한 번 정해지면 고정한다 (App.state.wseed). 예전에는 날마다 다시 계산해, 동률 순서(전력)가 바뀌면 같은 팀이 한 라운드에 두 번 배정되고 대회가 멈췄다
+  wireSeeds(e, Wd, l) {
+    const C = (App.state.wseed ||= {}); if (C[e.id]) return C[e.id];
+    const r = this.wireSeeds0(e, Wd, l); if (r) C[e.id] = r; return r;
+  },
+  wireSeeds0(e, Wd, l) {
+    const fixed = l.filter(m => !m.open || m.seeds);
+    if (fixed.length ? !fixed.every(m => m.dead || this.rec(m)) : !this.sourcesDone(e)) return null;
+    let order = fixed.length ? this.standings(fixed, e.league === 'INTL' ? null : e.league) : this.pool(e);
+    { const co = fixed.length && typeof CupDraft !== 'undefined' ? CupDraft.order(e, fixed) : null; if (co) order = co; }   // LCK컵 그룹 대항전 (js/cupdraft.js)
+    if (Wd.seedFrom && Clock.today() < e.start) return null;   // 시드는 대회가 시작되는 날의 순위로 (그 전에 고정되지 않게)
+    if (Wd.seedFrom) { const src = Schedule.events.find(x => x.base === Wd.seedFrom && x.year === e.year), def = Wd.exclude && this.defender(e, Wd.exclude);
+      order = this.standings(Schedule.all.filter(m => src && m.event === src.id && m.t.slice(0, 10) < e.start), e.league).filter(t => t !== def).slice(0, Wd.n); }
+    const f = this.wireFeed(e, Wd), feedT = new Set(f ? this.brk()[f.id] || [] : []);
+    const out = {}, used = new Set(), lr = {}, xs = [];
+    // DEF = 디펜딩 챔피언 (전년도 이 대회 우승팀, 게임 첫 해는 실제 우승팀)을 먼저 정한다. 순위로도 자격이 되면 그 리그는 다음 순위 팀이 한 자리 더 받는다
+    const seats = []; Wd.m.forEach((p, i) => p.forEach((s, j) => { if (!this.isWL(s) && s[0] !== 'Q') seats.push([i + ':' + j, s]); }));
+    seats.sort((a, c) => (c[1] === 'DEF') - (a[1] === 'DEF'));
+    for (const [key, s] of seats) {
+      const mm = s.match(/^([A-Z]+)(\d+)$/);
+      let t = null;
+      if (s === 'DEF') t = this.defender(e, e.base);
+      else if (mm && mm[1] === 'R') t = order[+mm[2] - 1];
+      else if (mm) { const L = (lr[mm[1]] ||= e.base === 'ewc' && mm[1] === 'LCK' ? this.lckEwc(e) : this.leagueRank(mm[1], e.year, e.start)); t = L.slice(+mm[2] - 1).find(x => !used.has(x) && !feedT.has(x)); }
+      if (!t || used.has(t) || feedT.has(t)) { xs.push(key); continue; }   // X · 없는 순위 · 겹치는 팀은 남은 팀 중 다음 순위로
+      used.add(t); out[key] = t;
+    }
+    // X 채우기 — 리그 대회: 남은 팀 중 다음 순위. 국제대회: 출전 팀이 가장 적은 리그의 다음 순위 팀(같으면 LCK · LPL · LEC · LCS 순),
+    //   이 대회가 진출팀을 보내는 본선에 직접 나가는 팀은 빼고 (예전에는 순위표 맨 위부터 채워 월즈에 LCK 6팀, 플레이-인에 LCK 1위가 들어갔다)
+    if (e.league !== 'INTL') {
+      const fill = order.filter(t => !used.has(t) && !feedT.has(t));
+      for (const key of xs) { const t = fill.shift(); if (!t) return null; used.add(t); out[key] = t; }
+      return out;
+    }
+    const next = Schedule.events.find(x => x.year === e.year && (this.WIRE[x.base] || {}).feed === e.base), skip = new Set(feedT);
+    if (next) (this.WIRE[next.base].m.flat()).forEach(s => { const mm = /^(LCK|LPL|LEC|LCS)(\d+)$/.exec(s); if (mm) { const t = (lr[mm[1]] ||= this.leagueRank(mm[1], e.year, e.start))[+mm[2] - 1]; if (t) skip.add(t); } });
+    const LG = ['LCK', 'LPL', 'LEC', 'LCS'], cnt = lg => [...used].filter(t => (Schedule.team(t) || {}).league === lg).length;
+    for (const key of xs) {
+      const lg = LG.map(x => [x, cnt(x), (lr[x] ||= this.leagueRank(x, e.year, e.start)).find(t => !used.has(t) && !skip.has(t))]).filter(x => x[2]).sort((a, c) => a[1] - c[1])[0];
+      if (!lg) return null; used.add(lg[2]); out[key] = lg[2];
+    }
+    return out;
+  },
+  wireQual(e, Wd) {
+    const f = this.wireFeed(e, Wd); if (!Wd.feed) return []; if (!f) return null;
+    const W = this.WIRE[Wd.feed], ms = this.byTime(this.bracket(f.id)); if (!W || ms.length !== W.m.length) return null;
+    const q = W.adv.map(s => this.wireAt(ms, s)); return q.every(Boolean) ? q : null;
+  },
+  wire(e, br, Wd, l) {
+    const ms = this.byTime(br); let seeds, qual;
+    const src = (s, i, j) => {
+      if (this.isWL(s)) return this.wireAt(ms, s);
+      if (s[0] === 'Q') { if (qual === undefined) qual = this.wireQual(e, Wd); return qual && qual[+s.slice(1) - 1]; }
+      if (seeds === undefined) seeds = this.wireSeeds(e, Wd, l); return seeds && seeds[i + ':' + j];
+    };
+    let ch = false;
+    const today = Clock.today();
+    ms.forEach((m, i) => {
+      if (this.rec(m) || m.void) return;
+      const a = src(Wd.m[i][0], i, 0), b = src(Wd.m[i][1], i, 1);
+      if (a && b && a !== b) { if (m.t1 !== a || m.t2 !== b) { m.t1 = a; m.t2 = b; ch = true; } return; }
+      // 성립할 수 없는 경기: 앞 경기(승자 · 패자 자리)가 모두 끝났는데 같은 팀이 되거나 앞 경기가 없어졌고 날짜가 지났으면 취소한다.
+      //   예전 규칙으로 치른 세이브(0.10.8 전)에서 LCK컵 결승이 성립하지 않아 '미정'으로 남고, 그 뒤 대회(Road to EWC · MSI · EWC)가 앞 대회를 기다리며 모두 멈췄다 (베타 제보)
+      const refs = Wd.m[i].filter(s => this.isWL(s)).map(s => ms[+s.slice(1)]);
+      if (refs.length === 2 && refs.every(r => r && (r.void || this.rec(r))) && m.t.slice(0, 10) < today) { m.void = true; m.t1 = m.t2 = null; ch = true; }   // void: 대진 자리는 남기고(연결표 경기 수 유지) 치른 것으로 본다
+    });
+    if (seeds === undefined) seeds = this.wireSeeds(e, Wd, l);
+    if (qual === undefined) qual = Wd.feed ? this.wireQual(e, Wd) : [];
+    if (seeds) { const b = this.brk(), list = [...new Set([...Object.values(seeds), ...(qual || [])])]; if (JSON.stringify(b[e.id]) !== JSON.stringify(list)) b[e.id] = list; }
+    return ch;
+  },
+  brk() { return (App.state.brk ||= {}); },
+  rec(m) { return this.st()[m.id]; },
+  pair(m) { const r = this.rec(m); return r && r.t1 ? [r.t1, r.t2] : [m.t1, m.t2]; },
+  winner(m) { const r = this.rec(m); if (!r) return null; const [a, b] = this.pair(m); return r.w === 1 ? a : b; },
+  loser(m) { const r = this.rec(m); if (!r) return null; const [a, b] = this.pair(m); return r.w === 1 ? b : a; },
+  evMatches(id) {
+    if (!this._em) { this._em = {}; Schedule.all.forEach(m => { (this._em[m.event] ||= []).push(m); }); }
+    return this._em[id] || [];
+  },
+  pw(id) { return ((this._pw ||= {})[id] ??= this.power(Schedule.team(id) || {})); },
+  done(id) { const l = this.evMatches(id); return l.length > 0 && l.every(m => m.dead || m.void || this.rec(m)); },
+  // 순위 (경기 승 → 세트 득실 → 전력)
+  standings(matches, league) {
+    const rows = {};
+    if (league) App.db.teams.filter(t => t.league === league).forEach(t => { rows[t.id] = { id: t.id, w: 0, l: 0, d: 0 }; });
+    matches.forEach(m => {
+      const r = this.rec(m); if (!r) return; const [a, b] = this.pair(m);
+      [[a, r.s1 - r.s2, r.w === 1], [b, r.s2 - r.s1, r.w === 2]].forEach(([id, d, win]) => { const x = rows[id] ||= { id, w: 0, l: 0, d: 0 }; win ? x.w++ : x.l++; x.d += d; });
+    });
+    return Object.values(rows).sort((a, b) => b.w - a.w || b.d - a.d || this.pw(b.id) - this.pw(a.id)).map(x => x.id);
+  },
+  byPower(league) { return App.db.teams.filter(t => t.league === league).map(t => t.id).sort((a, b) => this.pw(b) - this.pw(a)); },
+  bracket(id) { return this.evMatches(id).filter(m => m.open && !m.seeds && !m.dead); },
+  // 대회 최종 순위: 우승 · 준우승 · 나머지는 승패 (대진이 없으면 순위표)
+  ranking(e) {
+    const br = this.bracket(e.id), Wd = this.WIRE[e.base];
+    if (Wd && Wd.top && br.length === Wd.m.length) { const ms = this.byTime(br), top = Wd.top.map(s => this.wireAt(ms, s)).filter(Boolean); return [...new Set([...top, ...this.standings(br).filter(id => !top.includes(id))])]; }
+    if (!br.length) return this.standings(this.evMatches(e.id).filter(m => !m.dead), e.league === 'INTL' ? null : e.league);
+    const fin = br.filter(m => this.rec(m)).at(-1), champ = fin && this.winner(fin), ru = fin && this.loser(fin);
+    let rest = this.standings(br).filter(id => id !== champ && id !== ru);
+    // 더블 엘리미네이션(패자조가 있는 대진): 늦게 떨어진 팀이 위 — 승패만 보면 패자조 3라운드에서 진 팀이 2라운드에서 진 팀보다 아래로 갈 수 있다 (월즈 시드가 뒤바뀌던 문제)
+    if (Wd && Wd.m && Wd.m.some(x => x.some(s => /^L\d/.test(s)))) {
+      const out = {}; this.byTime(br).forEach(m => { if (!this.rec(m)) return; const l = this.loser(m); if (l) out[l] = m.t; });
+      const at = id => out[id] || '', pos = new Map(rest.map((id, i) => [id, i]));
+      rest = [...rest].sort((a, b) => at(b).localeCompare(at(a)) || pos.get(a) - pos.get(b));
+    }
+    return [champ, ru, ...rest].filter(Boolean);
+  },
+  // 리그의 최근 성적 순위 (국제대회 진출용): 그해 date 전에 끝난 마지막 단계의 순위, 나머지는 전력순
+  leagueRank(league, Y, date) {
+    const e = Schedule.events.filter(x => x.league === league && x.year === Y && ['regular', 'playoffs'].includes(x.kind) && x.end < date && this.done(x.id)).sort((a, b) => a.end.localeCompare(b.end)).at(-1);
+    let r = e ? this.ranking(e) : [];
+    // LPL 월즈 시드: 그랜드 파이널 우승 · 준우승, 그다음 지역 결승 진출 2팀 (예전에는 지역 결승 우승팀이 1시드가 됐다)
+    if (e && e.base === 'lpl-rf') { const gf = Schedule.events.find(x => x.base === 'lpl-gf' && x.year === Y), G = gf ? this.ranking(gf) : [], ms = this.byTime(this.bracket(e.id)), q = ['W0', 'W2'].map(s => ms.length === 3 ? this.wireAt(ms, s) : null).filter(Boolean);
+      r = [...new Set([...G.slice(0, 2), ...q, ...r, ...G])]; }
+    return [...r, ...this.byPower(league).filter(id => !r.includes(id))];
+  },
+  // 바로 다음 대회로 이어지는 플레이-인 (같은 리그, 열흘 안에 이어짐. LCK 플레이-인 → 플레이오프, 월즈 플레이-인 → 월즈)
+  near(a, b) { return a !== b && /playin/.test(a.base) && a.year === b.year && a.league === b.league && a.end <= b.start && Fmt.daysBetween(a.end, b.start) <= 10; },
+  feedOf(e) { return Schedule.events.find(x => this.near(x, e) && this.bracket(x.id).length); },
+  feeds(e) { return Schedule.events.find(x => this.near(e, x) && this.bracket(x.id).length); },
+  // 진출 후보 순서
+  pool(e) {
+    const Y = e.year;
+    if (e.league === 'INTL') {
+      const lists = Object.fromEntries(['LCK', 'LPL', 'LEC', 'LCS'].map(l => [l, this.leagueRank(l, Y, e.start)])), out = [];
+      for (let i = 0; out.length < 40 && i < 120; i++) { const x = lists[this.INTL[i % this.INTL.length]].shift(); if (x && !out.includes(x)) out.push(x); }
+      return out;
+    }
+    if (e.kind === 'event') return this.byPower(e.league);
+    const regs = Schedule.events.filter(x => x.league === e.league && x.year === Y && x.kind === 'regular' && x.end <= e.start).sort((a, b) => a.end.localeCompare(b.end));
+    const last = regs.at(-1); if (!last) return this.byPower(e.league);
+    if (e.base === 'lpl-gf' && typeof LPL !== 'undefined') { const o = LPL.order(e); if (o) return o; }   // 그랜드 파이널: 어센드 1~8위 + 너바나 1 · 2위 (js/lpl.js)
+    // LPL 지역 결승: 그랜드 파이널 3위부터 (1 · 2위는 이미 월즈 진출 — 실제 챔피언십 포인트 대신)
+    if (e.base === 'lpl-rf') { const gf = Schedule.events.find(x => x.base === 'lpl-gf' && x.year === Y); if (gf && this.done(gf.id)) return this.ranking(gf).slice(2); }
+    const src = [last, regs.find(x => x.id === last.dependsOn)].filter(Boolean);
+    const all = this.standings(src.flatMap(x => this.evMatches(x.id).filter(m => !m.dead)), e.league);
+    // LCK 3~4라운드: 레전드 그룹(1~2라운드 1~5위)이 먼저, 그다음 라이즈 그룹 — 그룹 안에서 1~4라운드 합산 성적 순 (실제 규정)
+    //   예전에는 10팀 전체 승수 순이라 라이즈 그룹 팀이 플레이오프에 직행하거나 플레이-인 대진이 실제와 달랐다
+    if (last.base === 'lck-r34' && src[1]) { const leg = new Set(this.standings(this.evMatches(src[1].id).filter(m => !m.dead), e.league).slice(0, 5)); return [...all.filter(id => leg.has(id)), ...all.filter(id => !leg.has(id))]; }
+    return all;
+  },
+  sourcesDone(e) {
+    if (e.kind === 'event') return true;
+    const before = Schedule.events.filter(x => x.year === e.year && x.kind !== 'event' && x.kind !== 'stove' && !x.past && x.end <= e.start && (e.league === 'INTL' ? x.league !== 'INTL' : x.league === e.league && x.kind === 'regular'));
+    if (e.base === 'lpl-rf') { const gf = Schedule.events.find(x => x.base === 'lpl-gf' && x.year === e.year); if (gf && !this.done(gf.id)) return false; }   // 지역 결승 시드는 그랜드 파이널 순위로 — 끝난 뒤에 정한다
+    return before.every(x => this.done(x.id));
+  },
+  // 진출팀 (정해지면 고정)
+  entrants(e, inEvent) {
+    const b = this.brk(); if (b[e.id]) return b[e.id];
+    const Q = this.Q[e.base] || Math.min(16, this.bracket(e.id).length + 1);
+    let list;
+    if (inEvent) {
+      const fixed = this.evMatches(e.id).filter(m => !m.open || m.seeds);
+      if (!fixed.every(m => m.dead || this.rec(m))) return null;
+      list = this.standings(fixed, e.league === 'INTL' ? null : e.league);
+    } else {
+      const feed = this.feedOf(e), next = this.feeds(e);
+      if (feed ? !this.done(feed.id) : !this.sourcesDone(e)) return null;
+      if (feed) { const fe = b[feed.id] || [], ch = this.ranking(feed)[0]; list = [...this.pool(feed).filter(id => !fe.includes(id)).slice(0, Q - 1), ch]; }
+      else if (next) list = this.pool(e).slice((this.Q[next.base] || 8) - 1);
+      else list = this.pool(e);
+    }
+    list = [...new Set(list.filter(Boolean))].slice(0, Q);
+    if (list.length < 2) return null;
+    return (b[e.id] = list);
+  },
+  // 라운드 하나를 채운다: 지기 전까지(L패) 살아남은 팀 중에서. 첫 라운드는 하위 시드부터(상위 시드 부전승), 이후는 덜 치른 팀 → 덜 진 팀, 결승은 최고 성적 둘
+  KO: /^(Quarterfinals|Semifinals|Third-Place Match|Finals)$/,
+  fillRound(round, prev, ents, isFirst, isLast, L, W = Infinity) {
+    const rec = {}; ents.forEach((id, i) => { rec[id] = { id, seed: i, p: 0, w: 0, l: 0 }; });
+    prev.forEach(m => { const w = rec[this.winner(m)], l = rec[this.loser(m)]; if (w) { w.p++; w.w++; } if (l) { l.p++; l.l++; } });
+    const cand = Object.values(rec).filter(x => x.l < L && x.w < W), k = round.length;
+    let pick;
+    if (isLast) pick = cand.sort((a, b) => a.l - b.l || b.w - a.w || a.seed - b.seed).slice(0, 2);
+    else if (isFirst && cand.length > 2 * k) pick = cand.sort((a, b) => b.seed - a.seed).slice(0, 2 * k);
+    else pick = cand.sort((a, b) => a.p - b.p || a.l - b.l || a.seed - b.seed).slice(0, 2 * Math.min(k, Math.floor(cand.length / 2)));
+    pick.sort((a, b) => a.l - b.l || a.seed - b.seed);
+    const pairs = [];
+    while (pick.length > 1) {
+      const a = pick.shift(); let j = pick.length - 1;
+      for (let i = pick.length - 1; i >= 0; i--) if (pick[i].l === a.l) { j = i; break; }
+      pairs.push([a.id, pick.splice(j, 1)[0].id]);
+    }
+    if (W !== Infinity) {   // 스위스: 진출 · 탈락이 걸린 경기(2승끼리 · 2패끼리)는 Bo3 자리, 나머지는 Bo1 자리 (예전에는 시간순이라 2승 팀 진출전이 Bo1이었다 — 베타 제보)
+      const dec = p => rec[p[0]].w === W - 1 || rec[p[0]].l === L - 1, d = pairs.filter(dec), n = pairs.filter(p => !dec(p));
+      round.forEach(m => { const p = m.bo > 1 ? (d.shift() || n.shift()) : (n.shift() || d.shift()); if (p) { m.t1 = p[0]; m.t2 = p[1]; } else m.dead = true; });
+      return;
+    }
+    round.forEach((m, i) => { if (pairs[i]) { m.t1 = pairs[i][0]; m.t2 = pairs[i][1]; } else m.dead = true; });
+  },
+  resolve() {
+    if (!App.db || !Schedule.all || !Schedule.all.length || !Schedule.events) return;
+    this._em = null; this._pw = {};
+    const evs = Schedule.events.filter(e => !e.past && e.kind !== 'stove').sort((a, b) => a.start.localeCompare(b.start) || a.end.localeCompare(b.end));
+    for (let pass = 0; pass < 40; pass++) {
+      let changed = false;
+      for (const e of evs) {
+        const l = this.evMatches(e.id);
+        // 저장된 결과의 팀이 우선
+        l.forEach(m => { const r = this.rec(m); if (r && r.t1 && (!m.t1 || !m.t2)) { m.t1 = r.t1; m.t2 = r.t2; } else if (!r && m.t1 && m.t1 === m.t2) { m.t1 = m.t2 = null; changed = true; } });   /* 안전장치: 같은 팀끼리 잡힌 안 치른 경기는 비우고 다시 채운다 (베타 제보: KeSPA컵 4강 GEN vs GEN) */
+        // 스위스 (월즈 · LCS Lock-In): 매 라운드 추첨 (js/swiss.js). 이미 예전 방식으로 치르던 대회는 예전 연결표 그대로
+        // LPL 1 · 2스플릿 플레이오프: 그룹별 시드 · 상대 지목 (js/lpl.js). 이미 예전 방식으로 치르던 대회는 그대로
+        if (['lpl-s1po', 'lpl-s2po'].includes(e.base) && typeof LPL !== 'undefined' && ((App.state.lplpo || {})[e.id] || !l.some(m => this.rec(m)))) { if (LPL.process(e, l)) changed = true; continue; }
+        // KeSPA컵: 실제 2026 진행 방식 (js/kespa.js). 이미 예전 방식으로 치르던 대회는 그대로
+        if (e.base === 'kespa' && typeof KeSPA !== 'undefined' && (KeSPA.st()[e.id] || !l.some(m => this.rec(m)))) { if (KeSPA.process(e, l)) changed = true; continue; }
+        if (typeof Swiss !== 'undefined' && Swiss.CFG[e.base] && (Swiss.st()[e.id] || !l.some(m => this.rec(m)) || Swiss.adopt(e, l))) { if (Swiss.process(e, l)) changed = true; continue; }
+        // 'S:n' → 앞 단계 n위
+        const sd = l.filter(m => m.seeds && (!m.t1 || !m.t2) && !m.dead);
+        const lplSeeds = sd.length && typeof LPL !== 'undefined' ? LPL.seeds(e) : null;   // LPL 2 · 3스플릿: 앞 플레이오프 결과로 그룹 (js/lpl.js)
+        if (sd.length && e.dependsOn && this.done(e.dependsOn) && lplSeeds !== 'wait') {
+          const rank = lplSeeds || this.standings(this.evMatches(e.dependsOn).filter(m => !m.dead), e.league);
+          sd.forEach(m => { m.t1 = rank[m.seeds[0] - 1]; m.t2 = rank[m.seeds[1] - 1]; if (!m.t1 || !m.t2) m.dead = true; });
+          changed = true;
+        }
+        // 대진 (라운드 = 탭)
+        const br = this.bracket(e.id); if (!br.length) continue;
+        const Wd = this.WIRE[e.base]; if (Wd && Wd.m.length === br.length) { if (this.wire(e, br, Wd, l)) changed = true; continue; }
+        const inEvent = l.some(m => !m.open || m.seeds);
+        // 라운드: 시간순으로 탭이 바뀔 때마다 새 라운드 (승자조·패자조의 같은 이름 라운드는 따로)
+        const rounds = []; [...br].sort((a, b) => a.t.localeCompare(b.t)).forEach(m => { const r = rounds.at(-1); r && r.tab === (m.tab || '') ? r.list.push(m) : rounds.push({ tab: m.tab || '', list: [m] }); });
+        // 토너먼트(8강 · 4강 · 3·4위전 · 결승)가 토너먼트 라운드 뒤에 오면: 바로 앞 라운드 승자끼리 (3·4위전은 패자끼리), 경기 순서대로
+        //   예전에는 'L패 전까지 생존' 규칙을 그대로 써서 8강 패자가 4강에 올라가고 8강 승자가 탈락하기도 했다 (베타 제보: 월즈 8강 승리 후 일정 종료)
+        let ko = false;
+        const koSrc = i => { const tab = rounds[i].tab; if (!this.KO.test(tab) || i < 1) return null; let src = rounds[i - 1]; if (tab === 'Finals' && src.tab === 'Third-Place Match') src = rounds[i - 2];
+          return src && this.KO.test(src.tab) && src.list.filter(m => !m.dead).length === rounds[i].list.filter(m => !m.dead).length * 2 ? src : null; };
+        for (let i = 1; i < rounds.length; i++) {
+          const tab = rounds[i].tab, src = koSrc(i); if (!src) continue;
+          const rd = rounds[i].list.filter(m => !m.dead).sort((a, b) => a.t.localeCompare(b.t)), sl = src.list.filter(m => !m.dead).sort((a, b) => a.t.localeCompare(b.t));
+          if (rd.some(m => this.rec(m)) || !sl.every(m => this.rec(m))) continue;
+          const pick = tab === 'Third-Place Match' ? m => this.loser(m) : m => this.winner(m);
+          if (rd.some((m, j) => pick(sl[2 * j]) === pick(sl[2 * j + 1]))) { rounds[i].dup = true; rd.forEach(m => { m.t1 = m.t2 = null; }); continue; }   /* 같은 팀이 되면 일반 규칙으로 */
+          rd.forEach((m, j) => { const a = pick(sl[2 * j]), b = pick(sl[2 * j + 1]); if (m.t1 !== a || m.t2 !== b) { m.t1 = a; m.t2 = b; ko = true; } });
+        }
+        if (ko) { changed = true; continue; }
+        for (let i = 0; i < rounds.length; i++) {
+          const rd = rounds[i].list.filter(m => !m.dead);
+          if (koSrc(i) && !rounds[i].dup) continue;   // 위에서 채운다
+          if (!rd.length || rd.every(m => m.t1 && m.t2)) continue;
+          const prev = rounds.slice(0, i).flatMap(r => r.list).filter(m => !m.dead);
+          if (!prev.every(m => this.rec(m))) break;
+          const ents = this.entrants(e, inEvent); if (!ents) break;
+          const n = br.length, Q = ents.length, L = n <= Q - 1 ? 1 : n <= 2 * Q - 1 ? 2 : 3;
+          // 월즈 스위스 스테이지: 3승 진출 · 3패 탈락 (3승 팀은 더 치르지 않는다)
+          const W = e.base === 'worlds' && !this.KO.test(rounds[i].tab) ? 3 : Infinity;
+          this.fillRound(rd, prev, ents, i === 0, i === rounds.length - 1, L, W);
+          changed = true;
+          break;
+        }
+      }
+      if (!changed) break;
+    }
+    if (Schedule.all.some(m => m.dead)) { Schedule.all = Schedule.all.filter(m => !m.dead); this._em = null; }
+    this.champions();
+    this._em = null;
+  },
+  // 번호가 어긋난 결과 정리 (베타 제보: LPL 그랜드 파이널에 LEC 팀, LEC 플레이오프에 LCS 팀 · 아직 안 열린 경기 결과)
+  //   결과는 '연도-m번호'로 저장하는데, 예전 버전에서 일정 번호가 한 번 바뀐 세이브는 그 전에 저장한 결과가 10칸 앞 경기에 붙어 있었다.
+  //   그 경기 날짜가 되면 저장된 결과의 팀이 대진을 차지해 다른 리그 팀이 플레이오프를 치렀다.
+  //   지우는 결과: 다른 대회 기록(e) · 리그 대회인데 다른 리그 팀 · 아직 오지 않은 날짜. 지운 경기가 지난 날짜면 다음 진행 때 조용히 다시 치른다
+  repair() {
+    const S = this.st(), today = Clock.today(), byId = new Map(Schedule.all.map(m => [m.id, m])), lg = id => (Schedule.team(id) || {}).league, hit = new Set();
+    for (const [id, r] of Object.entries(S)) {
+      const m = byId.get(id); if (!m || !r) continue;
+      const other = r.e ? r.e !== m.event : m.league !== 'INTL' && [r.t1, r.t2].some(t => t && lg(t) && lg(t) !== m.league);
+      if (other || m.t.slice(0, 10) > today) { delete S[id]; hit.add(m.event); if (m.open) { m.t1 = m.t2 = null; } }
+    }
+    if (!hit.size) return 0;
+    // 그 결과로 정해진 우승 · 진출 · 시드도 다시 (다른 리그 팀이 들어간 것만 — 국제대회는 우승만)
+    const C = App.state.champs || {}, B = App.state.brk || {}, W = App.state.wseed || {};
+    Schedule.events.filter(e => e.year === Clock.year(today) || hit.has(e.id)).forEach(e => {
+      const foreign = l => e.league !== 'INTL' && (l || []).some(t => t && lg(t) && lg(t) !== e.league);
+      if (hit.has(e.id) || foreign([C[e.id]])) delete C[e.id];
+      if (foreign(B[e.id])) delete B[e.id];
+      if (foreign(Object.values(W[e.id] || {}))) delete W[e.id];
+    });
+    console.info('[season] 어긋난 경기 결과 정리', [...hit]);
+    return hit.size;
+  },
+  qual(b) { return /rtm|-rf$|playin|ewcq/.test(b || ''); },   // 예선 대회 (1위 = 진출, 우승 아님)
+  // 우승 소식 (한 번만)
+  champions() {
+    const c = (App.state.champs ||= {});
+    Object.keys(c).forEach(id => { const e = Schedule.byEvent && Schedule.byEvent[id]; if (e && this.qual(e.base)) delete c[id]; });   // 예전 저장에 우승으로 남은 예선 1위 정리
+    Schedule.events.filter(e => !e.past && e.kind !== 'stove' && !c[e.id] && this.bracket(e.id).length >= 3 && !this.qual(e.base) && this.done(e.id)).forEach(e => {   /* 예선(플레이-인 · Road to MSI · 월즈 선발전 · Road to EWC)은 우승이 아니다 — 소식 · 우승 기록 없음 */
+      const id = this.ranking(e)[0], t = Schedule.team(id); if (!t) return;
+      c[e.id] = id;
+      if (typeof Market !== 'undefined' && Market.post) Market.post(`[우승] ${t.short} ${e.label} 우승`, `${Sim.josa(t.name, '이', '가')} ${e.label} 정상에 올랐습니다.`, null);
+      if (id === App.state.teamId && typeof Inbox !== 'undefined') Inbox.push({ from: { name: '구단 사무국', role: 'board' }, subject: `${e.label} 우승!`, link: 'match-history', body: `${e.label} 우승을 축하합니다. 구단 모두가 자랑스러워합니다.` });
+    });
+  },
+  // Results.list = 이 커리어에서 치른 경기만 (실제 지난 시즌 기록은 보여 주지 않는다)
+  inject() {
+    if (!Results.list) return;
+    Results._base ||= Results.list.slice();
+    const cur = Schedule.all.filter(m => this.st()[m.id]).map(m => { const r = this.st()[m.id], e = Schedule.eventOf(m); return { id: m.id, e: m.event, league: m.league, t1: m.t1, t2: m.t2, s1: r.s1, s2: r.s2, w: r.w, tab: m.tab || '', kst: Schedule.kst ? m.t : m.t, cur: true, n1: (Schedule.team(m.t1) || {}).name, n2: (Schedule.team(m.t2) || {}).name, evName: e ? e.label : m.event }; });
+    Results.list = cur;
+  },
+};
+
+// Results 보강: 새 시즌 대회 이름 · 정규 시즌 목록
+(() => {
+  const load = Results.load.bind(Results);
+  Results.load = () => load().then(() => Season.inject());
+  const ev = Results.ev.bind(Results);
+  Results.ev = id => (Results.meta.events || {})[id] || (Schedule.byEvent && Schedule.byEvent[id] ? { name: Schedule.byEvent[id].label, league: Schedule.byEvent[id].league, kind: Schedule.byEvent[id].kind } : ev(id));
+  // 공식 순위 (0.4): 그룹으로 나뉜 정규 단계는 위 그룹 팀이 먼저 (그룹 안에서는 승 → 세트 득실)
+  //   LCK 3·4라운드: 레전드 그룹(1·2라운드 1~5위)이 1~5위, 라이즈 그룹이 6~10위 — 성적은 1~4라운드 합산 (실제 규정)
+  //   LPL 스플릿 1: 어센드 → 중위 → 너바나 그룹 / 스플릿 2 · 3: 상위 → 하위 그룹
+  //   예전에는 그룹을 무시한 승수 순이라, 레전드 5위 팀이 승수가 적으면 10위로 잡혀 이사회 목표 · 대시보드 · 뉴스가 어긋났다 (베타 제보)
+  Results.groups = e => {
+    if (!e) return null;
+    try {
+      if (e.base === 'lck-r34') {
+        const r12 = Schedule.events.find(x => x.base === 'lck-r12' && x.year === e.year); if (!r12) return null;
+        const leg = Season.standings(Season.evMatches(r12.id).filter(m => !m.dead), e.league).slice(0, 5); if (leg.length < 5) return null;
+        const all = App.db.teams.filter(t => t.league === e.league).map(t => t.id);
+        return { stats: [r12.id, e.id], list: [['레전드 그룹', leg], ['라이즈 그룹', all.filter(id => !leg.includes(id))]] };
+      }
+      if (typeof LPL !== 'undefined' && e.base === 'lpl-s1') { const G = LPL.s1(e.year); return G ? { stats: [e.id], list: [['어센드 그룹', G.asc], ['중위 그룹', G.per], ['너바나 그룹', G.nir]] } : null; }
+      if (typeof LPL !== 'undefined' && (e.base === 'lpl-s2' || e.base === 'lpl-s3')) { const G = LPL.groups(e.year, e.base === 'lpl-s2' ? 's2' : 's3'); return G ? { stats: [e.id], list: [['상위 그룹', G.asc], ['하위 그룹', G.nir]] } : null; }
+    } catch (x) { return null; }
+    return null;
+  };
+  // ids가 그룹 단계 하나면(또는 '정규 시즌 종합'에 LCK 3·4라운드가 진행 중이면) 그룹 순서 · 그룹 표시(r.g), 아니면 예전 승수 순 그대로
+  Results.officialTable = (league, ids) => {
+    const evOf = id => Schedule.byEvent && Schedule.byEvent[id];
+    const played = id => Results.list.some(m => m.e === id && m.league === league);
+    const gid = ids.length === 1 ? ids[0] : ids.filter(id => played(id)).map(evOf).filter(e => e && e.base === 'lck-r34').map(e => e.id)[0];
+    const G = gid && Results.groups(evOf(gid));
+    if (!G) return Results.table(league, ids);
+    const statIds = ids.length === 1 ? G.stats : [...new Set([...ids, ...G.stats])];
+    const rows = Results.table(league, statIds), by = Object.fromEntries(rows.map(r => [r.t.id, r])), out = [];
+    G.list.forEach(([name, teams]) => teams.map(id => by[id]).filter(Boolean).sort((a, b) => b.w - a.w || (b.sw - b.sl) - (a.sw - a.sl) || b.sw - a.sw).forEach(r => out.push({ ...r, g: name })));
+    rows.filter(r => !out.some(x => x.t.id === r.t.id)).forEach(r => out.push(r));
+    return out;
+  };
+  Results.rankOf = (league, id) => { const cur = Results.current(league), rows = Results.officialTable(league, cur.ids), i = rows.findIndex(r => r.t.id === id); return { rank: i >= 0 ? i + 1 : rows.length || null, rows, cur, row: rows[i] || null }; };
+  const reg = Results.regularEvents.bind(Results);
+  Results.regularEvents = league => {
+    return Object.values(Schedule.byEvent || {}).filter(e => e.league === league && e.kind === 'regular' && e.year === Schedule.season()).sort((a, b) => a.start.localeCompare(b.start)).map(e => e.id);
+  };
+})();
+
+Engine.on(today => { Season.process(today); });
